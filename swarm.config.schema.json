@@ -138,12 +138,12 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "create": { "type": "string" },
-            "update": { "type": "string" },
-            "close": { "type": "string" },
-            "dep": { "type": "string" },
-            "comment": { "type": "string" },
-            "show": { "type": "string" }
+            "create": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "update": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "close": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "dep": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "comment": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+            "show": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
           }
         },
         "epic_pattern": { "type": "string", "default": "{project}-swarm-{run}" }

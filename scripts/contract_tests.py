@@ -429,8 +429,26 @@ def t13_tracker():
     assert result["ok"]
     registry_file = swarm_lib.registries_root(config) / "issue-registry.md"
     assert registry_file.exists() and "US-100" in registry_file.read_text(encoding="utf-8")
-    rendered = tracker.render("bd create --title=\"{title}\" --type={type}", {"title": "X", "type": "task"})
-    assert rendered == 'bd create --title="X" --type=task'
+    rendered = tracker.render_argv(["bd", "create", "--title", "{title}", "--type", "{type}"], {"title": "X", "type": "task"})
+    assert rendered == ["bd", "create", "--title", "X", "--type", "task"]
+    rendered_update = tracker.render_argv(["bd", "update", "{id}", "{args}"], {"id": "fix-1", "args": ["--status", "done"]})
+    assert rendered_update == ["bd", "update", "fix-1", "--status", "done"]
+    try:
+        tracker.render_argv('bd create --title="{title}"', {"title": "X"})
+        raise AssertionError("shell string tracker template not rejected")
+    except TypeError:
+        pass
+    # Shell metacharacters must arrive verbatim as argv with shell=False
+    payload_title = 'fix "x"; echo PWNED && $(whoami) `id` | cat'
+    custom_cfg = json.loads(json.dumps(config))
+    custom_cfg["tracker"]["adapter"] = "custom"
+    custom_cfg["tracker"]["commands"] = {
+        "comment": [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", "--id", "{id}", "--text", "{text}"]
+    }
+    inj = tracker.act(custom_cfg, run_dir, "comment", {"id": "fix-1", "text": payload_title}, "ct:comment:inj")
+    assert inj["ok"], inj
+    received = json.loads(inj["stdout_tail"].strip())
+    assert received == ["--id", "fix-1", "--text", payload_title], received
     if (FIXTURE / ".cursor" / "hooks" / "swarm" / "before_shell.py").exists():
         cfg2 = json.loads((FIXTURE / "swarm.config.json").read_text(encoding="utf-8"))
         cfg2["tracker"]["adapter"] = "beads"

@@ -37,7 +37,12 @@ def tracker_mutation_re(config: dict | None) -> re.Pattern | None:
     if adapter == "none":
         return None
     commands = config.get("tracker", {}).get("commands", {})
-    binaries = {str(tpl).split(" ", 1)[0] for tpl in commands.values() if tpl}
+    binaries = set()
+    for tpl in commands.values():
+        if isinstance(tpl, list) and tpl:
+            binaries.add(str(tpl[0]))
+        elif isinstance(tpl, str) and tpl:
+            binaries.add(tpl.split(" ", 1)[0])
     binaries.discard("")
     if not binaries:
         return None

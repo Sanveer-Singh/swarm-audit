@@ -48,8 +48,8 @@ def run_checks(config: dict, install_check: bool) -> list[dict]:
 
         adapter = cfg(config, "tracker.adapter", "none")
         if adapter != "none":
-            create_tpl = cfg(config, "tracker.commands.create", "")
-            binary = create_tpl.split(" ", 1)[0] if create_tpl else ""
+            create_tpl = cfg(config, "tracker.commands.create")
+            binary = create_tpl[0] if isinstance(create_tpl, list) and create_tpl else ""
             checks.append(check("tracker_cli", bool(binary) and shutil.which(binary) is not None, binary))
 
     occ = worst_case_occupancy(config)

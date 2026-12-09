@@ -492,6 +492,32 @@ def t14_installer():
             assert not (target / rel).exists(), f"uninstall left {rel}"
         merged = json.loads((hooks_dir / "hooks.json").read_text(encoding="utf-8"))
         assert merged["hooks"]["subagentStart"] == [{"command": "python existing_hook.py"}]
+
+        # Fix 5: default install refuses to clobber unmanaged pre-existing files; --force preserves & uninstall restores
+        preexisting = target / ".cursor" / "agents" / "swarm-auditor.md"
+        preexisting.parent.mkdir(parents=True, exist_ok=True)
+        original_content = "# user pre-existing custom auditor\n"
+        preexisting.write_text(original_content, encoding="utf-8")
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        assert proc.returncode != 0 and "unmanaged" in (proc.stdout + proc.stderr).lower(), proc.stdout + proc.stderr
+        assert preexisting.read_text(encoding="utf-8") == original_content, "refused install modified unmanaged file"
+
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks", "--force"], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert preexisting.read_text(encoding="utf-8") != original_content
+        m_forced = json.loads((target / "install-manifest.json").read_text(encoding="utf-8"))
+        assert ".cursor/agents/swarm-auditor.md" in (m_forced.get("preserved_originals") or {}), m_forced
+        # Re-install over managed install keeps preserved_originals intact
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        m_re = json.loads((target / "install-manifest.json").read_text(encoding="utf-8"))
+        assert ".cursor/agents/swarm-auditor.md" in (m_re.get("preserved_originals") or {}), m_re
+
+        proc = sh([sys.executable, str(SOURCE_ROOT / "uninstall.py"), "--target", str(target)], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert preexisting.exists() and preexisting.read_text(encoding="utf-8") == original_content, "uninstall failed to restore pre-existing original"
+        assert not (target / ".swarm-audit-originals").exists(), ".swarm-audit-originals not pruned after restore"
+
         record("14 installer", "PASS")
     finally:
         shutil.rmtree(target, ignore_errors=True)

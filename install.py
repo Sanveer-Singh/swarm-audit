@@ -65,6 +65,9 @@ class Transaction:
     def cleanup(self) -> None:
         if self.backup_dir.exists():
             shutil.rmtree(self.backup_dir, ignore_errors=True)
+        parent = self.backup_dir.parent
+        if parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
 
 
 def inject_model(text: str, agent_name: str, config: dict) -> str:
@@ -123,7 +126,7 @@ def run_is_live(target: Path) -> bool:
         return False
 
 
-def install(target: Path, *, skip_checks: bool) -> int:
+def install(target: Path, *, skip_checks: bool, force: bool = False) -> int:
     if not (target / ".git").exists():
         print(f"FAIL install: {target} is not a git repo root")
         return 1
@@ -141,70 +144,92 @@ def install(target: Path, *, skip_checks: bool) -> int:
     try:
         lock_fd.write(f"pid={time.time()}\n")
         lock_fd.close()
-        return _install_locked(target, skip_checks=skip_checks)
+        return _install_locked(target, skip_checks=skip_checks, force=force)
     finally:
         lock_path.unlink(missing_ok=True)
 
 
-def _install_locked(target: Path, *, skip_checks: bool) -> int:
+def _install_locked(target: Path, *, skip_checks: bool, force: bool = False) -> int:
+    existing_manifest_path = target / "install-manifest.json"
+    existing_managed: set[str] = set()
+    existing_preserved: dict[str, str] = {}
+    if existing_manifest_path.exists():
+        try:
+            prev = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
+            existing_managed = set((prev.get("files") or {}).keys())
+            existing_preserved = dict(prev.get("preserved_originals") or {})
+        except json.JSONDecodeError:
+            pass
+
+    config_path = target / "swarm.config.json"
+    config = (
+        json.loads(config_path.read_text(encoding="utf-8"))
+        if config_path.exists()
+        else json.loads((SOURCE / "swarm.config.example.json").read_text(encoding="utf-8"))
+    )
+    toolkit_rel = (config.get("paths") or {}).get("toolkit", "Docs/swarm-audit/toolkit")
+
+    planned: list[tuple[Path, bytes]] = []
+    for sub in ("scripts", "schemas", "docs", "modes"):
+        src_dir = SOURCE / sub
+        if not src_dir.exists():
+            continue
+        for src in sorted(src_dir.rglob("*")):
+            if src.is_file() and "__pycache__" not in src.parts:
+                planned.append((target / toolkit_rel / sub / src.relative_to(src_dir), src.read_bytes()))
+    example_src = SOURCE / "swarm.config.example.json"
+    if example_src.exists():
+        planned.append((target / toolkit_rel / "swarm.config.example.json", example_src.read_bytes()))
+    schema_src = SOURCE / "swarm.config.schema.json"
+    if schema_src.exists():
+        planned.append((target / toolkit_rel / "schemas" / "config.schema.json", schema_src.read_bytes()))
+    for src in sorted((SOURCE / "templates" / "agents").glob("*.md")):
+        text = inject_model(src.read_text(encoding="utf-8"), src.stem, config)
+        planned.append((target / ".cursor" / "agents" / src.name, text.encode("utf-8")))
+    for src in sorted((SOURCE / "templates" / "skills").rglob("SKILL.md")):
+        planned.append((target / ".agents" / "skills" / src.parent.name / "SKILL.md", src.read_bytes()))
+    for src in sorted((SOURCE / "templates" / "hooks").glob("*.py")):
+        planned.append((target / ".cursor" / "hooks" / "swarm" / src.name, src.read_bytes()))
+
+    unmanaged = [
+        str(dest.relative_to(target)).replace("\\", "/")
+        for dest, _ in planned
+        if dest.exists() and str(dest.relative_to(target)).replace("\\", "/") not in existing_managed
+    ]
+    if unmanaged and not force:
+        sample = ", ".join(unmanaged[:10])
+        more = f" (+{len(unmanaged) - 10} more)" if len(unmanaged) > 10 else ""
+        print(f"FAIL install: refusing to overwrite unmanaged pre-existing files: {sample}{more}. Re-run with --force to overwrite and preserve originals for uninstall.")
+        return 1
+
     tx = Transaction(target)
     manifest: dict = {
         "version": 1,
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "source": str(SOURCE),
         "files": {},
+        "preserved_originals": dict(existing_preserved),
         "hooks_json_managed_commands": [],
     }
     try:
         # 1. Config (from example if absent)
-        config_path = target / "swarm.config.json"
         if not config_path.exists():
             tx.write(config_path, (SOURCE / "swarm.config.example.json").read_bytes())
             print("wrote swarm.config.json from example — REVIEW IT before running an audit")
-        config = json.loads(config_path.read_text(encoding="utf-8"))
-        toolkit_rel = (config.get("paths") or {}).get("toolkit", "Docs/swarm-audit/toolkit")
 
         def record(dest: Path) -> None:
             manifest["files"][str(dest.relative_to(target)).replace("\\", "/")] = sha256_file(dest)
 
-        # 2. Toolkit: scripts, schemas, docs, modes + example config fixture
-        for sub in ("scripts", "schemas", "docs", "modes"):
-            src_dir = SOURCE / sub
-            if not src_dir.exists():
-                continue
-            for src in sorted(src_dir.rglob("*")):
-                if src.is_file() and "__pycache__" not in src.parts:
-                    dest = target / toolkit_rel / sub / src.relative_to(src_dir)
-                    tx.write(dest, src.read_bytes())
-                    record(dest)
-        example_src = SOURCE / "swarm.config.example.json"
-        if example_src.exists():
-            example_dest = target / toolkit_rel / "swarm.config.example.json"
-            tx.write(example_dest, example_src.read_bytes())
-            record(example_dest)
-        schema_src = SOURCE / "swarm.config.schema.json"
-        if schema_src.exists():
-            schema_dest = target / toolkit_rel / "schemas" / "config.schema.json"
-            tx.write(schema_dest, schema_src.read_bytes())
-            record(schema_dest)
-
-        # 3. Agents (model injection)
-        for src in sorted((SOURCE / "templates" / "agents").glob("*.md")):
-            text = inject_model(src.read_text(encoding="utf-8"), src.stem, config)
-            dest = target / ".cursor" / "agents" / src.name
-            tx.write(dest, text.encode("utf-8"))
-            record(dest)
-
-        # 4. Skills
-        for src in sorted((SOURCE / "templates" / "skills").rglob("SKILL.md")):
-            dest = target / ".agents" / "skills" / src.parent.name / "SKILL.md"
-            tx.write(dest, src.read_bytes())
-            record(dest)
-
-        # 5. Hooks
-        for src in sorted((SOURCE / "templates" / "hooks").glob("*.py")):
-            dest = target / ".cursor" / "hooks" / "swarm" / src.name
-            tx.write(dest, src.read_bytes())
+        # 2-5. Toolkit, agents, skills, hooks (preserving unmanaged originals under --force)
+        unmanaged_set = set(unmanaged)
+        for dest, content in planned:
+            rel = str(dest.relative_to(target)).replace("\\", "/")
+            if rel in unmanaged_set and dest.exists():
+                orig_rel = f".swarm-audit-originals/{rel}"
+                orig_dest = target / orig_rel
+                tx.write(orig_dest, dest.read_bytes())
+                manifest["preserved_originals"][rel] = orig_rel
+            tx.write(dest, content)
             record(dest)
 
         # 6. hooks.json three-way merge — Cursor reads .cursor/hooks.json, NOT
@@ -267,8 +292,9 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", required=True)
     parser.add_argument("--skip-checks", action="store_true", help="skip post-install contract tests and preflight")
+    parser.add_argument("--force", action="store_true", help="overwrite unmanaged pre-existing files (preserving originals for uninstall)")
     args = parser.parse_args()
-    return install(Path(args.target).resolve(), skip_checks=args.skip_checks)
+    return install(Path(args.target).resolve(), skip_checks=args.skip_checks, force=args.force)
 
 
 if __name__ == "__main__":

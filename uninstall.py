@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shutil
 from pathlib import Path
 
 
@@ -53,14 +54,22 @@ def main() -> int:
         print("FAIL uninstall: a swarm run is live. Close it or pass --force.")
         return 1
 
-    removed, kept = [], []
+    preserved = manifest.get("preserved_originals") or {}
+    removed, restored, kept = [], [], []
     for rel, expected in sorted(manifest.get("files", {}).items()):
         path = target / rel
         if not path.exists():
             continue
         if sha256_file(path) == expected:
-            path.unlink()
-            removed.append(rel)
+            orig_rel = preserved.get(rel)
+            orig_path = (target / orig_rel) if orig_rel else None
+            if orig_path is not None and orig_path.exists():
+                shutil.copy2(orig_path, path)
+                orig_path.unlink()
+                restored.append(rel)
+            else:
+                path.unlink()
+                removed.append(rel)
         else:
             kept.append(rel)
 
@@ -87,12 +96,19 @@ def main() -> int:
             hooks_json_path.unlink()
 
     # prune empty dirs we own
+    originals_dir = target / ".swarm-audit-originals"
+    if originals_dir.exists():
+        for d in sorted((p for p in originals_dir.rglob("*") if p.is_dir()), reverse=True):
+            if not any(d.iterdir()):
+                d.rmdir()
+        if not any(originals_dir.iterdir()):
+            originals_dir.rmdir()
     for owned in (target / ".cursor" / "hooks" / "swarm", target / ".agents" / "skills"):
         if owned.exists() and not any(owned.rglob("*")):
             owned.rmdir()
 
     manifest_path.unlink()
-    print(f"uninstalled: removed {len(removed)} files; kept {len(kept)} user-modified files: {kept[:10]}")
+    print(f"uninstalled: removed {len(removed)} files; restored {len(restored)} originals; kept {len(kept)} user-modified files: {kept[:10]}")
     print("note: swarm.config.json, run folders, and plans were intentionally left in place")
     return 0
 

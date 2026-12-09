@@ -942,6 +942,40 @@ def t29_redteam_fix_pack():
         elif gpath.exists():
             gpath.unlink()
 
+    # Fix 2: gates verify exact HEAD commit and merge gates candidate before advancing target
+    import gates as gates_mod
+
+    actual_head = sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip()
+    dry_res = gates_mod.execute(config, FIXTURE, "HEAD", mode=None, only=None, dry_run=True)
+    assert dry_res["commit"] == actual_head and dry_res["commit"] != "HEAD", dry_res
+    try:
+        gates_mod.execute(config, FIXTURE, "0" * 40, mode=None, only=None, dry_run=True)
+        raise AssertionError("mismatched commit not rejected by gates")
+    except ValueError as exc:
+        assert "unknown_commit" in str(exc) or "commit_mismatch" in str(exc)
+
+    fail_cfg = json.loads(json.dumps(config))
+    fail_cfg["gates"]["commands"] = [
+        {"id": "fail-int", "cmd": f'"{sys.executable}" -c "import sys; sys.exit(1)"', "timeout_s": 30, "required": True}
+    ]
+    head_before_fail = sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip()
+    res_fail = wt_mod_merge.create(config, run_dir, "t29-int-fail", "HEAD")
+    assert res_fail["ok"], res_fail
+    (Path(res_fail["path"]) / "src" / "should_not_land.py").write_text("x = 1\n", encoding="utf-8")
+    merged_fail = wt_mod_merge.merge(fail_cfg, run_dir, "t29-int-fail")
+    assert not merged_fail["ok"] and merged_fail["reason"] == "integration_gates_failed", merged_fail
+    assert sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip() == head_before_fail, "target branch advanced despite failed integration gate"
+    assert not (wt_mod_merge.worktrees_dir(config) / f"{run_dir.name}-t29-int-fail.integrate").exists(), "candidate integrate worktree leaked"
+    fail_receipt = json.loads(Path(merged_fail["gate_receipt"]).read_text(encoding="utf-8"))
+    assert fail_receipt["commit"] == merged_fail["candidate_commit"] and fail_receipt["passed"] is False
+    wt_mod_merge.remove(config, run_dir, "t29-int-fail")
+
+    # Verify passing merge receipt proves the exact merged commit passed
+    assert merged_res.get("gate_receipt"), merged_res
+    pass_receipt = json.loads(Path(merged_res["gate_receipt"]).read_text(encoding="utf-8"))
+    assert pass_receipt["passed"] is True and pass_receipt["integrate"] is True
+    assert pass_receipt["commit"] == merged_res["merge_commit"]
+
     record("29 red-team fix pack", "PASS")
 
 

@@ -34,22 +34,23 @@ def run_checks(config: dict, install_check: bool) -> list[dict]:
     proc = subprocess.run(["git", "rev-parse", "--is-inside-work-tree"], cwd=root, capture_output=True, text=True, check=False)
     checks.append(check("git_repo", proc.returncode == 0))
 
-    mode = cfg(config, "requirements.mode", "documented")
-    if mode == "documented":
-        missing = [r for r in cfg(config, "requirements.roots", []) or [] if not (root / r).exists()]
-        checks.append(check("requirement_roots_exist", not missing, str(missing)))
+    if not install_check:
+        mode = cfg(config, "requirements.mode", "documented")
+        if mode == "documented":
+            missing = [r for r in cfg(config, "requirements.roots", []) or [] if not (root / r).exists()]
+            checks.append(check("requirement_roots_exist", not missing, str(missing)))
 
-    gate_cmds = cfg(config, "gates.commands", []) or []
-    checks.append(check("gates_configured", len(gate_cmds) > 0, f"{len(gate_cmds)} gates"))
-    for gate in gate_cmds:
-        binary = str(gate.get("cmd", "")).split(" ", 1)[0]
-        checks.append(check(f"gate_binary:{gate.get('id')}", shutil.which(binary) is not None, binary))
+        gate_cmds = cfg(config, "gates.commands", []) or []
+        checks.append(check("gates_configured", len(gate_cmds) > 0, f"{len(gate_cmds)} gates"))
+        for gate in gate_cmds:
+            binary = str(gate.get("cmd", "")).split(" ", 1)[0]
+            checks.append(check(f"gate_binary:{gate.get('id')}", shutil.which(binary) is not None, binary))
 
-    adapter = cfg(config, "tracker.adapter", "none")
-    if adapter != "none":
-        create_tpl = cfg(config, "tracker.commands.create", "")
-        binary = create_tpl.split(" ", 1)[0] if create_tpl else ""
-        checks.append(check("tracker_cli", bool(binary) and shutil.which(binary) is not None, binary))
+        adapter = cfg(config, "tracker.adapter", "none")
+        if adapter != "none":
+            create_tpl = cfg(config, "tracker.commands.create", "")
+            binary = create_tpl.split(" ", 1)[0] if create_tpl else ""
+            checks.append(check("tracker_cli", bool(binary) and shutil.which(binary) is not None, binary))
 
     occ = worst_case_occupancy(config)
     checks.append(check("admission_worst_case_fits", occ["fits"], f"live={occ['live']}/{occ['max_live']} writers={occ['writers']}/{occ['max_writers']}"))
@@ -70,7 +71,7 @@ def run_checks(config: dict, install_check: bool) -> list[dict]:
     missing_agents = [a for a in expected_agents if not (agents_dir / f"{a}.md").exists()]
     checks.append(check("agent_templates_installed", not missing_agents, str(missing_agents)))
 
-    if "ui-ux" in (cfg(config, "modes.default", []) or []):
+    if not install_check and "ui-ux" in (cfg(config, "modes.default", []) or []):
         browser = bool(cfg(config, "mcp.browser", False))
         checks.append(check("ui_mode_requires_browser", browser, "ui-ux mode needs mcp.browser=true (or drop ui-ux from modes.default)"))
 

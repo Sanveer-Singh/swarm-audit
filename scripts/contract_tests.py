@@ -25,6 +25,7 @@ TOOLKIT = SCRIPTS.parent
 SOURCE_ROOT = TOOLKIT if (TOOLKIT / "templates").exists() else None
 
 FIXTURE = Path(tempfile.mkdtemp(prefix="swarm-contract-"))
+FIXTURE_PROJECT = f"fixture-{os.getpid()}"
 os.environ["SWARM_TARGET"] = str(FIXTURE)
 
 sys.path.insert(0, str(SCRIPTS))
@@ -71,7 +72,7 @@ def setup_fixture() -> None:
         encoding="utf-8",
     )
     config = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    config["project"]["name"] = "fixture"
+    config["project"]["name"] = FIXTURE_PROJECT
     config["requirements"]["roots"] = ["docs-req"]
     config["requirements"]["id_patterns"] = ["US-[0-9]+"]
     config["gates"]["commands"] = [
@@ -140,7 +141,7 @@ def t01_config_schema():
     import swarm_lib
 
     config = swarm_lib.load_config(FIXTURE)
-    assert config["project"]["name"] == "fixture"
+    assert config["project"]["name"] == FIXTURE_PROJECT
     schema = json.loads((TOOLKIT / "schemas" / "config.schema.json").read_text(encoding="utf-8")) if (TOOLKIT / "schemas" / "config.schema.json").exists() else json.loads((SOURCE_ROOT / "swarm.config.schema.json").read_text(encoding="utf-8"))
     good = json.loads((FIXTURE / "swarm.config.json").read_text(encoding="utf-8"))
     assert not swarm_lib._required_keys_from_schema(schema, good)
@@ -452,8 +453,10 @@ def t14_installer():
         hooks_dir.mkdir(parents=True)
         (hooks_dir / "hooks.json").write_text(json.dumps({"hooks": {"subagentStart": [{"command": "python existing_hook.py"}]}}), encoding="utf-8")
         env = {"SWARM_TARGET": str(target)}
-        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        # Documented default install command (with post-install checks enabled) on a clean repo
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target)], SOURCE_ROOT, env=env)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (target / "Docs" / "swarm-audit" / "toolkit" / "swarm.config.example.json").exists(), "example config fixture missing from installed toolkit"
         manifest1 = (target / "install-manifest.json").read_text(encoding="utf-8")
         merged = json.loads((hooks_dir / "hooks.json").read_text(encoding="utf-8"))
         starts = [e["command"] for e in merged["hooks"]["subagentStart"]]
@@ -974,6 +977,7 @@ def main() -> int:
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed"
           + (f", {sum(1 for r in RESULTS if r[1] == 'SKIP')} skipped" if any(r[1] == "SKIP" for r in RESULTS) else ""))
     shutil.rmtree(FIXTURE, ignore_errors=True)
+    shutil.rmtree(Path.home() / ".swarm-audit" / "worktrees" / FIXTURE_PROJECT, ignore_errors=True)
     return 1 if failed else 0
 
 

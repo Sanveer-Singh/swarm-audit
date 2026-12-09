@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -166,7 +167,7 @@ def _install_locked(target: Path, *, skip_checks: bool) -> int:
         def record(dest: Path) -> None:
             manifest["files"][str(dest.relative_to(target)).replace("\\", "/")] = sha256_file(dest)
 
-        # 2. Toolkit: scripts, schemas, docs, modes
+        # 2. Toolkit: scripts, schemas, docs, modes + example config fixture
         for sub in ("scripts", "schemas", "docs", "modes"):
             src_dir = SOURCE / sub
             if not src_dir.exists():
@@ -176,6 +177,16 @@ def _install_locked(target: Path, *, skip_checks: bool) -> int:
                     dest = target / toolkit_rel / sub / src.relative_to(src_dir)
                     tx.write(dest, src.read_bytes())
                     record(dest)
+        example_src = SOURCE / "swarm.config.example.json"
+        if example_src.exists():
+            example_dest = target / toolkit_rel / "swarm.config.example.json"
+            tx.write(example_dest, example_src.read_bytes())
+            record(example_dest)
+        schema_src = SOURCE / "swarm.config.schema.json"
+        if schema_src.exists():
+            schema_dest = target / toolkit_rel / "schemas" / "config.schema.json"
+            tx.write(schema_dest, schema_src.read_bytes())
+            record(schema_dest)
 
         # 3. Agents (model injection)
         for src in sorted((SOURCE / "templates" / "agents").glob("*.md")):
@@ -218,14 +229,23 @@ def _install_locked(target: Path, *, skip_checks: bool) -> int:
         # 8. Post-install checks
         if not skip_checks:
             scripts_dir = target / toolkit_rel / "scripts"
+            check_env = {**os.environ, "SWARM_INSTALL_TARGET": str(target), "SWARM_TARGET": str(target)}
             contract = scripts_dir / "contract_tests.py"
             if contract.exists():
-                proc = subprocess.run([sys.executable, str(contract)], cwd=target, capture_output=True, text=True, timeout=600)
+                proc = subprocess.run(
+                    [sys.executable, str(contract)],
+                    cwd=target,
+                    env=check_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=600,
+                )
                 if proc.returncode != 0:
                     raise RuntimeError(f"contract_tests failed:\n{proc.stdout[-2000:]}\n{proc.stderr[-1000:]}")
             proc = subprocess.run(
                 [sys.executable, str(scripts_dir / "preflight.py"), "--install-check"],
                 cwd=target,
+                env=check_env,
                 capture_output=True,
                 text=True,
                 timeout=300,

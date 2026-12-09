@@ -15,9 +15,63 @@ import subprocess
 import sys
 from pathlib import Path
 
-from swarm_lib import cfg, current_run_dir, dump_json, load_config, now_iso, repo_root
+from swarm_lib import cfg, current_run_dir, dump_json, load_config, norm_path, now_iso, repo_root
 
 IS_WINDOWS = os.name == "nt"
+
+
+def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", *args], cwd=cwd, text=True, capture_output=True, check=False)
+
+
+def verify_commit(worktree: Path, expected: str | None) -> str:
+    """Resolve worktree HEAD and verify an explicit --commit matches it."""
+    head_proc = _git(["rev-parse", "--verify", "HEAD^{commit}"], worktree)
+    if head_proc.returncode != 0:
+        raise ValueError(f"not_a_git_commit:{worktree}:{head_proc.stderr.strip()}")
+    actual = head_proc.stdout.strip()
+    if expected and expected != "HEAD":
+        exp_proc = _git(["rev-parse", "--verify", f"{expected}^{{commit}}"], worktree)
+        if exp_proc.returncode != 0:
+            raise ValueError(f"unknown_commit:{expected}")
+        expected_sha = exp_proc.stdout.strip()
+        if expected_sha != actual:
+            raise ValueError(f"commit_mismatch:expected={expected_sha},actual={actual}")
+    return actual
+
+
+def dirty_files(worktree: Path, config: dict) -> list[str]:
+    """Return non-artifact uncommitted/untracked files in worktree."""
+    proc = _git(["status", "--porcelain"], worktree)
+    env_file = cfg(config, "worktree.env_file", ".worktree-env")
+    seeded = {env_file}
+    db_template = cfg(config, "worktree.db_template")
+    if db_template:
+        seeded.add(Path(db_template).name)
+    artifact_roots = tuple(
+        norm_path(cfg(config, key, default)).rstrip("/") + "/"
+        for key, default in (
+            ("paths.run_root", "Docs/swarm-audit/runs"),
+            ("paths.toolkit", "Docs/swarm-audit/toolkit"),
+        )
+    )
+    fold = (lambda s: s.casefold()) if IS_WINDOWS else (lambda s: s)
+    folded_roots = tuple(fold(r) for r in artifact_roots)
+    dirty = []
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            continue
+        rel = norm_path(line[3:].strip().strip('"').rstrip("/"))
+        parts = rel.split("/")
+        if (
+            Path(rel).name in seeded
+            or "__pycache__" in parts
+            or rel.endswith((".pyc", ".pyo"))
+            or fold(rel).startswith(folded_roots)
+        ):
+            continue
+        dirty.append(rel)
+    return dirty
 
 
 def run_gate(command: dict, cwd: Path) -> dict:
@@ -68,7 +122,30 @@ def gate_commands(config: dict, mode: str | None) -> list[dict]:
     return commands
 
 
-def execute(config: dict, worktree: Path, commit: str, *, mode: str | None, only: list[str] | None, dry_run: bool) -> dict:
+def execute(
+    config: dict,
+    worktree: Path,
+    commit: str | None,
+    *,
+    mode: str | None,
+    only: list[str] | None,
+    dry_run: bool,
+    integrate: bool = False,
+) -> dict:
+    actual_commit = verify_commit(worktree, commit)
+    if integrate and not dry_run:
+        dirty = dirty_files(worktree, config)
+        if dirty:
+            return {
+                "commit": actual_commit,
+                "worktree": str(worktree),
+                "integrate": True,
+                "gates": [],
+                "passed": False,
+                "reason": "worktree_dirty",
+                "dirty_files": dirty[:10],
+                "at": now_iso(),
+            }
     receipts = []
     failed = False
     for command in gate_commands(config, mode):
@@ -78,7 +155,7 @@ def execute(config: dict, worktree: Path, commit: str, *, mode: str | None, only
             receipt = {
                 "gate_id": command["id"],
                 "cmd": command["cmd"],
-                "commit": commit,
+                "commit": actual_commit,
                 "exit_code": 0,
                 "summary": "dry_run",
                 "dry_run": True,
@@ -88,11 +165,20 @@ def execute(config: dict, worktree: Path, commit: str, *, mode: str | None, only
         else:
             gate_cwd = worktree / command.get("cwd", ".") if command.get("cwd", ".") != "." else worktree
             receipt = run_gate(command, gate_cwd)
-            receipt["commit"] = commit
+            receipt["commit"] = actual_commit
         receipts.append(receipt)
         if receipt["exit_code"] != 0 and receipt.get("required", True):
             failed = True
-    return {"commit": commit, "worktree": str(worktree), "gates": receipts, "passed": not failed, "at": now_iso()}
+    result = {
+        "commit": actual_commit,
+        "worktree": str(worktree),
+        "gates": receipts,
+        "passed": not failed,
+        "at": now_iso(),
+    }
+    if integrate:
+        result["integrate"] = True
+    return result
 
 
 def main() -> int:
@@ -107,25 +193,28 @@ def main() -> int:
     args = parser.parse_args()
     config = load_config()
     worktree = Path(args.worktree) if args.worktree else repo_root(config)
-    result = execute(
-        config,
-        worktree,
-        args.commit,
-        mode=args.mode,
-        only=[x for x in (args.only or "").split(",") if x] or None,
-        dry_run=args.dry_run,
-    )
-    if args.integrate:
-        result["integrate"] = True
+    try:
+        result = execute(
+            config,
+            worktree,
+            args.commit,
+            mode=args.mode,
+            only=[x for x in (args.only or "").split(",") if x] or None,
+            dry_run=args.dry_run,
+            integrate=args.integrate,
+        )
+    except ValueError as exc:
+        print(json.dumps({"passed": False, "error": str(exc)}, indent=2))
+        return 1
     out = Path(args.out) if args.out else None
     if out is None:
         run_dir = current_run_dir(config)
         if run_dir is not None:
             stem = "integrate" if args.integrate else "gates"
-            out = run_dir / "gate-receipts" / f"{stem}-{args.commit[:12]}.json"
+            out = run_dir / "gate-receipts" / f"{stem}-{result['commit'][:12]}.json"
     if out is not None:
         dump_json(out, result)
-    print(json.dumps({"passed": result["passed"], "gates": [(g["gate_id"], g["exit_code"]) for g in result["gates"]]}, indent=2))
+    print(json.dumps({"passed": result["passed"], "commit": result["commit"], "gates": [(g["gate_id"], g["exit_code"]) for g in result["gates"]]}, indent=2))
     return 0 if result["passed"] else 1
 
 

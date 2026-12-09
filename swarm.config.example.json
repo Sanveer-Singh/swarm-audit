@@ -57,12 +57,12 @@
   "tracker": {
     "adapter": "beads",
     "commands": {
-      "create": "bd create --title=\"{title}\" --type={type} --spec-id={spec_id} --parent={parent}",
-      "update": "bd update {id} {args}",
-      "close": "bd close {id}",
-      "dep": "bd dep add {id} {depends_on}",
-      "comment": "bd comments add {id} \"{text}\"",
-      "show": "bd show {id}"
+      "create": ["bd", "create", "--title", "{title}", "--type", "{type}", "--spec-id", "{spec_id}", "--parent", "{parent}"],
+      "update": ["bd", "update", "{id}", "{args}"],
+      "close": ["bd", "close", "{id}"],
+      "dep": ["bd", "dep", "add", "{id}", "{depends_on}"],
+      "comment": ["bd", "comments", "add", "{id}", "{text}"],
+      "show": ["bd", "show", "{id}"]
     },
     "epic_pattern": "{project}-swarm-{run}"
   },

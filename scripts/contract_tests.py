@@ -25,6 +25,7 @@ TOOLKIT = SCRIPTS.parent
 SOURCE_ROOT = TOOLKIT if (TOOLKIT / "templates").exists() else None
 
 FIXTURE = Path(tempfile.mkdtemp(prefix="swarm-contract-"))
+FIXTURE_PROJECT = f"fixture-{os.getpid()}"
 os.environ["SWARM_TARGET"] = str(FIXTURE)
 
 sys.path.insert(0, str(SCRIPTS))
@@ -71,7 +72,7 @@ def setup_fixture() -> None:
         encoding="utf-8",
     )
     config = json.loads(EXAMPLE_CONFIG.read_text(encoding="utf-8"))
-    config["project"]["name"] = "fixture"
+    config["project"]["name"] = FIXTURE_PROJECT
     config["requirements"]["roots"] = ["docs-req"]
     config["requirements"]["id_patterns"] = ["US-[0-9]+"]
     config["gates"]["commands"] = [
@@ -140,7 +141,7 @@ def t01_config_schema():
     import swarm_lib
 
     config = swarm_lib.load_config(FIXTURE)
-    assert config["project"]["name"] == "fixture"
+    assert config["project"]["name"] == FIXTURE_PROJECT
     schema = json.loads((TOOLKIT / "schemas" / "config.schema.json").read_text(encoding="utf-8")) if (TOOLKIT / "schemas" / "config.schema.json").exists() else json.loads((SOURCE_ROOT / "swarm.config.schema.json").read_text(encoding="utf-8"))
     good = json.loads((FIXTURE / "swarm.config.json").read_text(encoding="utf-8"))
     assert not swarm_lib._required_keys_from_schema(schema, good)
@@ -428,8 +429,26 @@ def t13_tracker():
     assert result["ok"]
     registry_file = swarm_lib.registries_root(config) / "issue-registry.md"
     assert registry_file.exists() and "US-100" in registry_file.read_text(encoding="utf-8")
-    rendered = tracker.render("bd create --title=\"{title}\" --type={type}", {"title": "X", "type": "task"})
-    assert rendered == 'bd create --title="X" --type=task'
+    rendered = tracker.render_argv(["bd", "create", "--title", "{title}", "--type", "{type}"], {"title": "X", "type": "task"})
+    assert rendered == ["bd", "create", "--title", "X", "--type", "task"]
+    rendered_update = tracker.render_argv(["bd", "update", "{id}", "{args}"], {"id": "fix-1", "args": ["--status", "done"]})
+    assert rendered_update == ["bd", "update", "fix-1", "--status", "done"]
+    try:
+        tracker.render_argv('bd create --title="{title}"', {"title": "X"})
+        raise AssertionError("shell string tracker template not rejected")
+    except TypeError:
+        pass
+    # Shell metacharacters must arrive verbatim as argv with shell=False
+    payload_title = 'fix "x"; echo PWNED && $(whoami) `id` | cat'
+    custom_cfg = json.loads(json.dumps(config))
+    custom_cfg["tracker"]["adapter"] = "custom"
+    custom_cfg["tracker"]["commands"] = {
+        "comment": [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", "--id", "{id}", "--text", "{text}"]
+    }
+    inj = tracker.act(custom_cfg, run_dir, "comment", {"id": "fix-1", "text": payload_title}, "ct:comment:inj")
+    assert inj["ok"], inj
+    received = json.loads(inj["stdout_tail"].strip())
+    assert received == ["--id", "fix-1", "--text", payload_title], received
     if (FIXTURE / ".cursor" / "hooks" / "swarm" / "before_shell.py").exists():
         cfg2 = json.loads((FIXTURE / "swarm.config.json").read_text(encoding="utf-8"))
         cfg2["tracker"]["adapter"] = "beads"
@@ -452,8 +471,10 @@ def t14_installer():
         hooks_dir.mkdir(parents=True)
         (hooks_dir / "hooks.json").write_text(json.dumps({"hooks": {"subagentStart": [{"command": "python existing_hook.py"}]}}), encoding="utf-8")
         env = {"SWARM_TARGET": str(target)}
-        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        # Documented default install command (with post-install checks enabled) on a clean repo
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target)], SOURCE_ROOT, env=env)
         assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert (target / "Docs" / "swarm-audit" / "toolkit" / "swarm.config.example.json").exists(), "example config fixture missing from installed toolkit"
         manifest1 = (target / "install-manifest.json").read_text(encoding="utf-8")
         merged = json.loads((hooks_dir / "hooks.json").read_text(encoding="utf-8"))
         starts = [e["command"] for e in merged["hooks"]["subagentStart"]]
@@ -471,6 +492,32 @@ def t14_installer():
             assert not (target / rel).exists(), f"uninstall left {rel}"
         merged = json.loads((hooks_dir / "hooks.json").read_text(encoding="utf-8"))
         assert merged["hooks"]["subagentStart"] == [{"command": "python existing_hook.py"}]
+
+        # Fix 5: default install refuses to clobber unmanaged pre-existing files; --force preserves & uninstall restores
+        preexisting = target / ".cursor" / "agents" / "swarm-auditor.md"
+        preexisting.parent.mkdir(parents=True, exist_ok=True)
+        original_content = "# user pre-existing custom auditor\n"
+        preexisting.write_text(original_content, encoding="utf-8")
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        assert proc.returncode != 0 and "unmanaged" in (proc.stdout + proc.stderr).lower(), proc.stdout + proc.stderr
+        assert preexisting.read_text(encoding="utf-8") == original_content, "refused install modified unmanaged file"
+
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks", "--force"], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert preexisting.read_text(encoding="utf-8") != original_content
+        m_forced = json.loads((target / "install-manifest.json").read_text(encoding="utf-8"))
+        assert ".cursor/agents/swarm-auditor.md" in (m_forced.get("preserved_originals") or {}), m_forced
+        # Re-install over managed install keeps preserved_originals intact
+        proc = sh([sys.executable, str(SOURCE_ROOT / "install.py"), "--target", str(target), "--skip-checks"], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        m_re = json.loads((target / "install-manifest.json").read_text(encoding="utf-8"))
+        assert ".cursor/agents/swarm-auditor.md" in (m_re.get("preserved_originals") or {}), m_re
+
+        proc = sh([sys.executable, str(SOURCE_ROOT / "uninstall.py"), "--target", str(target)], SOURCE_ROOT, env=env)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert preexisting.exists() and preexisting.read_text(encoding="utf-8") == original_content, "uninstall failed to restore pre-existing original"
+        assert not (target / ".swarm-audit-originals").exists(), ".swarm-audit-originals not pruned after restore"
+
         record("14 installer", "PASS")
     finally:
         shutil.rmtree(target, ignore_errors=True)
@@ -939,6 +986,73 @@ def t29_redteam_fix_pack():
         elif gpath.exists():
             gpath.unlink()
 
+    # Fix 2: gates verify exact HEAD commit and merge gates candidate before advancing target
+    import gates as gates_mod
+
+    actual_head = sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip()
+    dry_res = gates_mod.execute(config, FIXTURE, "HEAD", mode=None, only=None, dry_run=True)
+    assert dry_res["commit"] == actual_head and dry_res["commit"] != "HEAD", dry_res
+    try:
+        gates_mod.execute(config, FIXTURE, "0" * 40, mode=None, only=None, dry_run=True)
+        raise AssertionError("mismatched commit not rejected by gates")
+    except ValueError as exc:
+        assert "unknown_commit" in str(exc) or "commit_mismatch" in str(exc)
+
+    fail_cfg = json.loads(json.dumps(config))
+    fail_cfg["gates"]["commands"] = [
+        {"id": "fail-int", "cmd": f'"{sys.executable}" -c "import sys; sys.exit(1)"', "timeout_s": 30, "required": True}
+    ]
+    head_before_fail = sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip()
+    res_fail = wt_mod_merge.create(config, run_dir, "t29-int-fail", "HEAD")
+    assert res_fail["ok"], res_fail
+    (Path(res_fail["path"]) / "src" / "should_not_land.py").write_text("x = 1\n", encoding="utf-8")
+    merged_fail = wt_mod_merge.merge(fail_cfg, run_dir, "t29-int-fail")
+    assert not merged_fail["ok"] and merged_fail["reason"] == "integration_gates_failed", merged_fail
+    assert sh(["git", "rev-parse", "HEAD"], FIXTURE).stdout.strip() == head_before_fail, "target branch advanced despite failed integration gate"
+    assert not (wt_mod_merge.worktrees_dir(config) / f"{run_dir.name}-t29-int-fail.integrate").exists(), "candidate integrate worktree leaked"
+    fail_receipt = json.loads(Path(merged_fail["gate_receipt"]).read_text(encoding="utf-8"))
+    assert fail_receipt["commit"] == merged_fail["candidate_commit"] and fail_receipt["passed"] is False
+    wt_mod_merge.remove(config, run_dir, "t29-int-fail")
+
+    # Verify passing merge receipt proves the exact merged commit passed
+    assert merged_res.get("gate_receipt"), merged_res
+    pass_receipt = json.loads(Path(merged_res["gate_receipt"]).read_text(encoding="utf-8"))
+    assert pass_receipt["passed"] is True and pass_receipt["integrate"] is True
+    assert pass_receipt["commit"] == merged_res["merge_commit"]
+
+    # Fix 4: failed setup cleans up worktree/branch/port; reconcile verifies git worktree + allocation + setup_ok
+    bad_setup_cfg = json.loads(json.dumps(config))
+    bad_setup_cfg["worktree"]["setup_script"] = f'"{sys.executable}" -c "import sys; sys.exit(2)"'
+    bad_res = wt_mod_merge.create(bad_setup_cfg, run_dir, "t29-bad-setup", "HEAD")
+    assert not bad_res["ok"] and "setup_script_failed" in bad_res["reason"], bad_res
+    assert not Path(bad_res["path"]).exists(), "failed setup_script left worktree directory behind"
+    allocs_after_bad = json.loads(wt_mod_merge.allocations_path(run_dir).read_text(encoding="utf-8"))
+    assert "t29-bad-setup" not in allocs_after_bad, "failed setup_script left allocation behind"
+
+    # Orphan directory on disk without allocation/git worktree must reconcile as rolled_back (landed=False)
+    orphan_dir = wt_mod_merge.worktrees_dir(config) / f"{run_dir.name}-t29-orphan"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    journal.Entry(
+        run_dir,
+        "ct:t29:wt-orphan",
+        {"action": "worktree-create", "check": "worktree_ready", "task_id": "t29-orphan", "path": str(orphan_dir)},
+    ).open()
+    rec_orphan = journal.reconcile(run_dir, config=config)
+    assert any(r["key"] == "ct:t29:wt-orphan" and r["landed"] is False for r in rec_orphan["resolved"]), rec_orphan
+    shutil.rmtree(orphan_dir, ignore_errors=True)
+
+    # Properly created worktree reconciles as completed (landed=True)
+    good_wt = wt_mod_merge.create(config, run_dir, "t29-ready", "HEAD")
+    assert good_wt["ok"], good_wt
+    journal.Entry(
+        run_dir,
+        "ct:t29:wt-ready",
+        {"action": "worktree-create", "check": "worktree_ready", "task_id": "t29-ready", "path": good_wt["path"]},
+    ).open()
+    rec_ready = journal.reconcile(run_dir, config=config)
+    assert any(r["key"] == "ct:t29:wt-ready" and r["landed"] is True for r in rec_ready["resolved"]), rec_ready
+    wt_mod_merge.remove(config, run_dir, "t29-ready")
+
     record("29 red-team fix pack", "PASS")
 
 
@@ -974,6 +1088,7 @@ def main() -> int:
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} passed"
           + (f", {sum(1 for r in RESULTS if r[1] == 'SKIP')} skipped" if any(r[1] == "SKIP" for r in RESULTS) else ""))
     shutil.rmtree(FIXTURE, ignore_errors=True)
+    shutil.rmtree(Path.home() / ".swarm-audit" / "worktrees" / FIXTURE_PROJECT, ignore_errors=True)
     return 1 if failed else 0
 
 

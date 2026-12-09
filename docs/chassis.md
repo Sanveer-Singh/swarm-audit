@@ -17,7 +17,7 @@ enforces legal transitions; every phase advance requires the listed gate and wri
 | `wave` | orchestrator (`conflict_graph.py`) | wave batches | topo sort on depends_on → path-conflict coloring → severity ordering |
 | `course` | swarm-owner per task (or flat stages when `orchestration.tier=flat`) | course report + worktree diff | see `owner-course.md` |
 | `verify` | orchestrator (`course_verify.py` + re-run `gates.py`) | verification receipt | deterministic checks pass; report claims never trusted raw |
-| `integrate` | orchestrator (journaled) | merge commit, `gates --integrate` receipt | gates PASS; conflicts → human question |
+| `integrate` | orchestrator (journaled) | candidate merge gated on isolated worktree, `gates --integrate` receipt for exact SHA, then target fast-forward | gates PASS on exact candidate commit; conflict or gate failure leaves target branch untouched → human question |
 | `cleanup` | orchestrator | worktree removed, task closed | close checklist (run-layout.md) |
 | `close` | orchestrator | final report, leftovers, human-queue summary | all tasks terminal |
 

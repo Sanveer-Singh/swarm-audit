@@ -20,18 +20,30 @@ from journal import already_completed, journaled
 from swarm_lib import cfg, current_run_dir, load_config, now_iso, registries_root, repo_root
 
 ID_HINT = re.compile(r"\b([a-z][a-z0-9]*-[a-z0-9.]+)\b")
+PLACEHOLDER_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
 
 
-def render(template: str, params: dict) -> str:
-    out = template
-    for key, value in params.items():
-        out = out.replace("{" + key + "}", str(value))
-    return out
+def render_argv(template: list[str], params: dict) -> list[str]:
+    """Render an argv template without shell interpolation."""
+    if not isinstance(template, list) or not template or not all(isinstance(t, str) for t in template):
+        raise TypeError("tracker command template must be a non-empty list of argv strings (shell strings are disallowed)")
+    argv: list[str] = []
+    for token in template:
+        whole = PLACEHOLDER_RE.fullmatch(token)
+        if whole and whole.group(1) in params and isinstance(params[whole.group(1)], list):
+            argv.extend(str(item) for item in params[whole.group(1)])
+            continue
+        rendered = PLACEHOLDER_RE.sub(
+            lambda m: str(params[m.group(1)]) if m.group(1) in params else m.group(0),
+            token,
+        )
+        argv.append(rendered)
+    return argv
 
 
-def execute(config: dict, command: str) -> dict:
+def execute(config: dict, argv: list[str]) -> dict:
     proc = subprocess.run(
-        command, shell=True, cwd=repo_root(config), text=True, capture_output=True, check=False, timeout=120
+        argv, shell=False, cwd=repo_root(config), text=True, capture_output=True, check=False, timeout=120
     )
     return {
         "ok": proc.returncode == 0,
@@ -72,8 +84,12 @@ def act(config: dict, run_dir: Path, action: str, params: dict, idempotency_key:
         if not template:
             entry.rollback(f"no template for action {action}")
             return {"action": action, "ok": False, "stderr_tail": f"no tracker.commands.{action}"}
-        command = render(template, params)
-        result = execute(config, command)
+        try:
+            argv = render_argv(template, params)
+        except TypeError as exc:
+            entry.rollback(str(exc))
+            return {"action": action, "ok": False, "stderr_tail": str(exc)}
+        result = execute(config, argv)
         result["action"] = action
         if result["ok"]:
             external = params.get("id") or parse_id(result["stdout_tail"])

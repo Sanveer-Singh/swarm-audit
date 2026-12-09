@@ -79,6 +79,70 @@ def release_port(run_dir: Path, task_id: str) -> None:
         dump_json(gpath, registry)
 
 
+def is_registered_worktree(root: Path, wt_path: Path) -> bool:
+    """True iff wt_path is currently registered in `git worktree list --porcelain`."""
+    proc = git(["worktree", "list", "--porcelain"], root)
+    if proc.returncode != 0:
+        return False
+    target = str(wt_path.resolve())
+    if Path("a").resolve() == Path("A").resolve():
+        target = target.casefold()
+    for line in proc.stdout.splitlines():
+        if line.startswith("worktree "):
+            listed = str(Path(line[len("worktree "):].strip()).resolve())
+            if Path("a").resolve() == Path("A").resolve():
+                listed = listed.casefold()
+            if listed == target:
+                return True
+    return False
+
+
+def verify_ready(config: dict, run_dir: Path, task_id: str, expected_path: str | None = None) -> dict:
+    """Verify a worktree setup completed: git worktree + allocation/port + setup_ok."""
+    allocs = load_json(allocations_path(run_dir)) if allocations_path(run_dir).exists() else {}
+    alloc = allocs.get(task_id)
+    has_alloc = bool(
+        isinstance(alloc, dict)
+        and not alloc.get("quarantined")
+        and alloc.get("path")
+        and alloc.get("branch")
+        and isinstance(alloc.get("port"), int)
+    )
+    setup_ok = bool(has_alloc and alloc.get("status") == "ready" and alloc.get("setup_ok") is True)
+    wt_path = Path(alloc["path"]) if has_alloc else (Path(expected_path) if expected_path else None)
+    path_matches = True
+    if has_alloc and expected_path:
+        p1, p2 = str(Path(alloc["path"]).resolve()), str(Path(expected_path).resolve())
+        path_matches = (p1.casefold() == p2.casefold()) if Path("a").resolve() == Path("A").resolve() else (p1 == p2)
+    git_wt = bool(wt_path and wt_path.exists() and is_registered_worktree(repo_root(config), wt_path))
+    ready = bool(has_alloc and path_matches and setup_ok and git_wt)
+    return {
+        "ready": ready,
+        "checks": {
+            "git_worktree": git_wt,
+            "allocation": has_alloc and path_matches,
+            "setup_ok": setup_ok,
+        },
+    }
+
+
+def _cleanup_failed_create(root: Path, run_dir: Path, task_id: str, path: Path, branch: str) -> None:
+    release_port(run_dir, task_id)
+    git(["worktree", "remove", "--force", str(path)], root)
+    shutil.rmtree(path, ignore_errors=True)
+    git(["branch", "-D", branch], root)
+    git(["worktree", "prune"], root)
+    try:
+        apath = allocations_path(run_dir)
+        if apath.exists():
+            allocs = load_json(apath)
+            if task_id in allocs and allocs[task_id].get("status") != "ready":
+                allocs.pop(task_id, None)
+                dump_json(apath, allocs)
+    except Exception:  # noqa: BLE001 - best-effort cleanup on rollback
+        pass
+
+
 def create(config: dict, run_dir: Path, task_id: str, base_commit: str) -> dict:
     root = repo_root(config)
     allocs = load_json(allocations_path(run_dir)) if allocations_path(run_dir).exists() else {}
@@ -90,16 +154,18 @@ def create(config: dict, run_dir: Path, task_id: str, base_commit: str) -> dict:
     path = worktrees_dir(config) / f"{run_dir.name}-{task_id}"
     existing = allocs.get(task_id)
     if path.exists():
-        if existing and existing.get("path") == str(path):
-            # crash-safe idempotent create (F06): return the existing allocation
+        if existing and verify_ready(config, run_dir, task_id, expected_path=str(path))["ready"]:
+            # crash-safe idempotent create (F06): return the existing verified allocation
             return {"ok": True, "path": str(path), "branch": existing.get("branch", branch),
                     "port": existing.get("port"), "existing": True}
         return {"ok": False, "reason": "worktree_exists_unallocated", "path": str(path)}
     result = git(["worktree", "add", "-b", branch, str(path), base_commit], root)
     if result.returncode != 0:
         return {"ok": False, "reason": result.stderr[-500:], "path": str(path)}
-    port = allocate_port(config, run_dir, task_id)
+    steps = {"worktree": True, "port": False, "env": False, "setup": False}
     try:
+        port = allocate_port(config, run_dir, task_id)
+        steps["port"] = True
         env_lines = [f"SWARM_TASK={task_id}", f"SWARM_PORT={port}"]
         db_template = cfg(config, "worktree.db_template")
         if db_template and (root / db_template).exists():
@@ -108,18 +174,37 @@ def create(config: dict, run_dir: Path, task_id: str, base_commit: str) -> dict:
             env_lines.append(f"SWARM_DB={db_dest.name}")
         env_file = cfg(config, "worktree.env_file", ".worktree-env")
         (path / env_file).write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+        steps["env"] = True
         setup = cfg(config, "worktree.setup_script")
         setup_result = None
         if setup:
             proc = subprocess.run(setup, shell=True, cwd=path, text=True, capture_output=True, check=False, timeout=600)
             setup_result = {"exit_code": proc.returncode, "tail": (proc.stdout + proc.stderr)[-800:]}
-        allocs = load_json(allocations_path(run_dir))
-        allocs[task_id] = {**allocs.get(task_id, {}), "path": str(path), "branch": branch, "created": now_iso()}
+            if proc.returncode != 0:
+                _cleanup_failed_create(root, run_dir, task_id, path, branch)
+                return {
+                    "ok": False,
+                    "reason": f"setup_script_failed:exit_{proc.returncode}",
+                    "path": str(path),
+                    "setup": setup_result,
+                }
+        steps["setup"] = True
+        allocs = load_json(allocations_path(run_dir)) if allocations_path(run_dir).exists() else {}
+        allocs[task_id] = {
+            **allocs.get(task_id, {}),
+            "path": str(path),
+            "branch": branch,
+            "port": port,
+            "created": now_iso(),
+            "steps": steps,
+            "setup_ok": True,
+            "status": "ready",
+        }
         dump_json(allocations_path(run_dir), allocs)
     except Exception:
-        # Ports live in a GLOBAL registry: any failure after allocation must free
-        # the port or it leaks across runs (delta F07).
-        release_port(run_dir, task_id)
+        # Roll back port, git worktree, branch, and partial allocation so recovery
+        # never mistakes an incomplete directory for a usable worktree.
+        _cleanup_failed_create(root, run_dir, task_id, path, branch)
         raise
     return {"ok": True, "path": str(path), "branch": branch, "port": port, "setup": setup_result}
 

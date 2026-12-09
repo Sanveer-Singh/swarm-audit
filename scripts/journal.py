@@ -114,9 +114,11 @@ def incomplete(run_dir: Path) -> list[dict]:
     return [row for row in state_of(run_dir).values() if row.get("status") == "intent"]
 
 
-def reconcile(run_dir: Path) -> dict:
+def reconcile(run_dir: Path, config: dict | None = None) -> dict:
     """Auto-resolve incomplete entries whose intent declares a deterministic check:
 
+    - intent.check == "worktree_ready": effect landed iff the git worktree,
+      allocation/port, and setup-success record all verify
     - intent.check == "path_exists": effect landed iff intent.path exists
     - intent.check == "path_absent": effect landed iff intent.path is gone
 
@@ -129,7 +131,20 @@ def reconcile(run_dir: Path) -> dict:
         intent = row.get("intent") or {}
         check = intent.get("check")
         target = intent.get("path")
-        if check in {"path_exists", "path_absent"} and target:
+        if check == "worktree_ready":
+            task_id = intent.get("task_id") or row.get("task_id")
+            if task_id:
+                import worktree as wt_mod
+
+                cfg_obj = config if config is not None else load_config()
+                status = wt_mod.verify_ready(cfg_obj, run_dir, str(task_id), expected_path=target)
+                landed = bool(status["ready"])
+                note = f"auto:worktree_ready={landed}:{json.dumps(status['checks'], sort_keys=True)}"
+                mark_reconciled(run_dir, row["idempotency_key"], note, landed)
+                resolved.append({"key": row["idempotency_key"], "landed": landed, "checks": status["checks"]})
+                continue
+            needs_review.append(row)
+        elif check in {"path_exists", "path_absent"} and target:
             landed = Path(target).exists() if check == "path_exists" else not Path(target).exists()
             mark_reconciled(run_dir, row["idempotency_key"], f"auto:{check}={landed}", landed)
             resolved.append({"key": row["idempotency_key"], "landed": landed})
@@ -169,7 +184,7 @@ def main() -> int:
         print("FAIL journal: CURRENT missing")
         return 1
     if args.cmd == "reconcile":
-        result = reconcile(run_dir)
+        result = reconcile(run_dir, config=config)
         print(json.dumps(result, indent=2))
         return 1 if result["needs_review"] else 0
     if args.cmd == "mark":

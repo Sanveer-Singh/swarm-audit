@@ -994,6 +994,39 @@ def t29_redteam_fix_pack():
     assert pass_receipt["passed"] is True and pass_receipt["integrate"] is True
     assert pass_receipt["commit"] == merged_res["merge_commit"]
 
+    # Fix 4: failed setup cleans up worktree/branch/port; reconcile verifies git worktree + allocation + setup_ok
+    bad_setup_cfg = json.loads(json.dumps(config))
+    bad_setup_cfg["worktree"]["setup_script"] = f'"{sys.executable}" -c "import sys; sys.exit(2)"'
+    bad_res = wt_mod_merge.create(bad_setup_cfg, run_dir, "t29-bad-setup", "HEAD")
+    assert not bad_res["ok"] and "setup_script_failed" in bad_res["reason"], bad_res
+    assert not Path(bad_res["path"]).exists(), "failed setup_script left worktree directory behind"
+    allocs_after_bad = json.loads(wt_mod_merge.allocations_path(run_dir).read_text(encoding="utf-8"))
+    assert "t29-bad-setup" not in allocs_after_bad, "failed setup_script left allocation behind"
+
+    # Orphan directory on disk without allocation/git worktree must reconcile as rolled_back (landed=False)
+    orphan_dir = wt_mod_merge.worktrees_dir(config) / f"{run_dir.name}-t29-orphan"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    journal.Entry(
+        run_dir,
+        "ct:t29:wt-orphan",
+        {"action": "worktree-create", "check": "worktree_ready", "task_id": "t29-orphan", "path": str(orphan_dir)},
+    ).open()
+    rec_orphan = journal.reconcile(run_dir, config=config)
+    assert any(r["key"] == "ct:t29:wt-orphan" and r["landed"] is False for r in rec_orphan["resolved"]), rec_orphan
+    shutil.rmtree(orphan_dir, ignore_errors=True)
+
+    # Properly created worktree reconciles as completed (landed=True)
+    good_wt = wt_mod_merge.create(config, run_dir, "t29-ready", "HEAD")
+    assert good_wt["ok"], good_wt
+    journal.Entry(
+        run_dir,
+        "ct:t29:wt-ready",
+        {"action": "worktree-create", "check": "worktree_ready", "task_id": "t29-ready", "path": good_wt["path"]},
+    ).open()
+    rec_ready = journal.reconcile(run_dir, config=config)
+    assert any(r["key"] == "ct:t29:wt-ready" and r["landed"] is True for r in rec_ready["resolved"]), rec_ready
+    wt_mod_merge.remove(config, run_dir, "t29-ready")
+
     record("29 red-team fix pack", "PASS")
 
 
